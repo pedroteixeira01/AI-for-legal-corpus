@@ -19,6 +19,11 @@ ENTIDADES_LGPD = ["PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "BR_CPF"]
 # (não estão em ENTIDADES_LGPD): sem ignorá-las, ele emite um aviso por ocorrência.
 LABELS_NER_IGNORADOS = ["MISC"]
 
+# O spaCy recusa textos acima de nlp.max_length (1.000.000 de caracteres) e consome cerca de
+# 1 GB de memória temporária por 100.000 caracteres. Em vez de aumentar o limite, o texto é
+# analisado em blocos menores, cortados em quebras de linha/espaços para não partir nomes.
+TAMANHO_MAX_BLOCO_NER = 50_000
+
 
 class _SemAvisoDeRecognizerDeOutroIdioma(logging.Filter):
     """load_predefined_recognizers carrega recognizers de en/es/it/pl e avisa que não os
@@ -49,6 +54,29 @@ def _criar_recognizer_cpf() -> PatternRecognizer:
         patterns=padroes,
         context=["cpf", "cadastro de pessoa física", "inscrição"],
     )
+
+
+def _dividir_em_blocos(texto: str, tamanho_max: int | None = None) -> List[tuple[int, str]]:
+    """Divide o texto em blocos de até `tamanho_max` caracteres, devolvendo (offset, bloco).
+
+    O corte prefere o último parágrafo, depois a última quebra de linha e por fim o último
+    espaço da metade final do bloco; só corta no meio de uma palavra se não houver nenhum.
+    """
+    tamanho_max = tamanho_max or TAMANHO_MAX_BLOCO_NER
+    blocos: List[tuple[int, str]] = []
+    inicio = 0
+    while inicio < len(texto):
+        fim = min(inicio + tamanho_max, len(texto))
+        if fim < len(texto):
+            metade = inicio + tamanho_max // 2
+            for separador in ("\n\n", "\n", " "):
+                corte = texto.rfind(separador, metade, fim)
+                if corte != -1:
+                    fim = corte + len(separador)
+                    break
+        blocos.append((inicio, texto[inicio:fim]))
+        inicio = fim
+    return blocos
 
 
 class LGPDAnonymizer:
@@ -111,15 +139,22 @@ class LGPDAnonymizer:
     def modo(self) -> str:
         return "presidio_pt" if self.ner_ativo else "regex_only"
 
+    def _analisar_resultados(self, texto: str) -> List[RecognizerResult]:
+        """Roda o Presidio em blocos (limite de tamanho do spaCy), com offsets globais."""
+        assert self.analyzer is not None
+        resultados: List[RecognizerResult] = []
+        for deslocamento, bloco in _dividir_em_blocos(texto):
+            for r in self.analyzer.analyze(text=bloco, entities=ENTIDADES_LGPD, language=self._idioma):
+                r.start += deslocamento
+                r.end += deslocamento
+                resultados.append(r)
+        return resultados
+
     def analisar(self, texto: str) -> List[EntidadeDetectada]:
         """Retorna as entidades sensíveis detectadas pelo Presidio, sem anonimizar."""
         if not self.ner_ativo or self.analyzer is None:
             return []
-        resultados: List[RecognizerResult] = self.analyzer.analyze(
-            text=texto,
-            entities=ENTIDADES_LGPD,
-            language=self._idioma,
-        )
+        resultados = self._analisar_resultados(texto)
         return [
             EntidadeDetectada(tipo=r.entity_type, inicio=r.start, fim=r.end, score=round(r.score, 4))
             for r in resultados
@@ -129,11 +164,7 @@ class LGPDAnonymizer:
         texto_anonimizado = texto
 
         if self.ner_ativo and self.analyzer is not None:
-            resultados: List[RecognizerResult] = self.analyzer.analyze(
-                text=texto,
-                entities=ENTIDADES_LGPD,
-                language=self._idioma,
-            )
+            resultados = self._analisar_resultados(texto)
             texto_anonimizado = self.anonymizer.anonymize(
                 text=texto_anonimizado,
                 analyzer_results=resultados,

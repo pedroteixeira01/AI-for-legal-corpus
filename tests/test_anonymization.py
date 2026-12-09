@@ -70,3 +70,29 @@ def test_sanitizar_nao_emite_avisos_do_presidio(anonymizer, caplog):
         anonymizer.sanitizar(texto)
 
     assert "MISC" not in caplog.text
+
+
+def test_dividir_em_blocos_preserva_o_texto_e_os_offsets():
+    from app.anonymization.service import _dividir_em_blocos
+
+    texto = ("Parágrafo de teste com algumas palavras.\n\n" * 50) + "x" * 300  # termina sem separador
+    blocos = _dividir_em_blocos(texto, tamanho_max=200)
+
+    assert all(len(b) <= 200 for _, b in blocos)
+    assert "".join(b for _, b in blocos) == texto
+    assert all(texto[off : off + len(b)] == b for off, b in blocos)
+
+
+@pytest.mark.skipif(not get_anonymizer().ner_ativo, reason="Requer o modelo spaCy pt_core_news_lg instalado")
+def test_sanitizar_texto_maior_que_o_limite_do_spacy(anonymizer, monkeypatch):
+    # Textos > nlp.max_length (1.000.000 de caracteres) levantavam ValueError [E088] -> HTTP 500.
+    # Reduz o tamanho do bloco para simular o caso sem gerar um texto gigante.
+    monkeypatch.setattr("app.anonymization.service.TAMANHO_MAX_BLOCO_NER", 300)
+    paragrafo = "O recurso foi desprovido. A parte João da Silva, CPF 123.456.789-00, compareceu.\n\n"
+    texto = paragrafo * 20
+
+    texto_anonimizado = anonymizer.sanitizar(texto)
+
+    assert "123.456.789-00" not in texto_anonimizado
+    assert "João da Silva" not in texto_anonimizado
+    assert texto_anonimizado.count("O recurso foi desprovido.") == 20
